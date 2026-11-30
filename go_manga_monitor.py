@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Go-Manga Update Monitor
-Monitors https://www.go-manga.com/manga/?order=update for new chapter updates
+Monitors https://www.go-mangax.com/manga/?order=update for new chapter updates
 and sends notifications via Telegram.
 """
 
@@ -453,19 +453,20 @@ class GoMangaScraper:
             title_elem = soup.find("h1") or soup.find("h2", class_=lambda x: x and "title" in x.lower())
             title = title_elem.get_text(strip=True) if title_elem else "Unknown"
 
-            # Extract type
+            # Read display labels, not arbitrary text (styles contain ".Ongoing").
+            types = {k.casefold(): k for k in ("MANGA", "MANHWA", "MANHUA", "COMIC", "NOVEL")}
+            statuses = {"ongoing": "Ongoing", "completed": "Completed",
+                        "hiatus": "Hiatus", "จบ": "Completed", "อนโยน": "Hiatus"}
             type_ = "UNKNOWN"
-            type_elem = soup.find(text=re.compile(r"(MANHWA|MANGA|MANHUA)", re.IGNORECASE))
-            if type_elem:
-                match = re.search(r"(MANHWA|MANGA|MANHUA)", str(type_elem), re.IGNORECASE)
-                if match:
-                    type_ = match.group(1).upper()
-
-            # Extract status
             status = "Unknown"
-            status_elem = soup.find(text=re.compile(r"(Ongoing|Completed|Hiatus|จบ|อนโยน)", re.IGNORECASE))
-            if status_elem:
-                status = str(status_elem).strip()
+            for label in soup.select(".tsinfo .imptdt, .tsinfo tr, .infotable tr, .infox .imptdt, .statusind"):
+                words = " ".join(label.stripped_strings).casefold()
+                if words.startswith("type"):
+                    type_ = types.get(words[4:].strip(" :"), type_)
+                elif words.startswith("status"):
+                    status = statuses.get(words[6:].strip(" :"), status)
+                elif "statusind" in label.get("class", ()):
+                    status = statuses.get(words, status)
 
             # Extract rating
             rating = "N/A"
@@ -475,7 +476,7 @@ class GoMangaScraper:
                 if m:
                     rating = m.group(1)
             if rating == "N/A":
-                rating_elem = soup.find(text=re.compile(r"\d\.\d"))
+                rating_elem = soup.find(string=re.compile(r"\d\.\d"))
                 if rating_elem:
                     match = re.search(r"(\d\.\d)", str(rating_elem))
                     if match:
@@ -590,8 +591,8 @@ class GoMangaScraper:
             return None
         if not manga.cover_image:
             manga.cover_image = manga_info.get("cover_image", "")
-        if manga.type_ == "UNKNOWN":
-            manga.type_ = manga_info.get("type_", "UNKNOWN")
+        if manga_info.get("type_", "UNKNOWN") != "UNKNOWN":
+            manga.type_ = manga_info["type_"]
         if manga.rating in ("N/A", ""):
             manga.rating = manga_info.get("rating", "N/A")
         if manga_info.get("title"):
@@ -681,8 +682,8 @@ class GoMangaScraper:
             # Fill any gaps using the richer list-page data
             if not manga.cover_image:
                 manga.cover_image = manga_info.get("cover_image", "")
-            if manga.type_ == "UNKNOWN":
-                manga.type_ = manga_info.get("type_", "UNKNOWN")
+            if manga_info.get("type_", "UNKNOWN") != "UNKNOWN":
+                manga.type_ = manga_info["type_"]
             if manga.rating in ("N/A", ""):
                 manga.rating = manga_info.get("rating", "N/A")
             # The list-page title is the reliable one; the detail page <h1> is
@@ -755,8 +756,8 @@ class GoMangaScraper:
             # Prefer the reliable list-page fields for display
             if not manga.cover_image:
                 manga.cover_image = manga_info.get("cover_image", "")
-            if manga.type_ == "UNKNOWN":
-                manga.type_ = manga_info.get("type_", "UNKNOWN")
+            if manga_info.get("type_", "UNKNOWN") != "UNKNOWN":
+                manga.type_ = manga_info["type_"]
             if manga.rating in ("N/A", ""):
                 manga.rating = manga_info.get("rating", "N/A")
             if manga_info.get("title"):
@@ -789,12 +790,18 @@ class TelegramNotifier:
             self._ledger = DeliveryLedger(make_store(DELIVERY_FILE), target_scope(self.bot_token, self.chat_id))
         return self._ledger
 
-    def _post_result(self, method, payload, timeout):
+    def _post_result(self, method, payload, timeout, *, files=None):
         if os.environ.get("BACKFILL_DRYRUN", "").strip().lower() in ("1", "true", "yes"):
             return SendResult("rejected", method)
         try:
-            response = requests.post(f"{self.api_url}/{method}", json=payload,
-                                     timeout=timeout, allow_redirects=False)
+            if files:
+                form = {key: json.dumps(val) if isinstance(val, dict) else val
+                        for key, val in payload.items()}
+                response = requests.post(f"{self.api_url}/{method}", data=form, files=files,
+                                         timeout=timeout, allow_redirects=False)
+            else:
+                response = requests.post(f"{self.api_url}/{method}", json=payload,
+                                         timeout=timeout, allow_redirects=False)
             status = getattr(response, "status_code", 200)
             body = response.json()
             if isinstance(body, dict):
@@ -805,6 +812,7 @@ class TelegramNotifier:
                 code = body.get("error_code")
                 if ((status == 200 or 400 <= status < 500) and body.get("ok") is False
                         and type(code) is int and 400 <= code < 500):
+                    print(f"[WARN] Telegram {method} explicitly rejected (code {code})")
                     return SendResult("rejected", method)
         except Exception:
             pass
@@ -900,23 +908,59 @@ class TelegramNotifier:
             print(f"[ERROR] Failed to getUpdates: {e}", file=sys.stderr)
             return []
 
+    @staticmethod
+    def fetch_source_cover(photo_url):
+        """Read a bounded image from Go-Manga's public uploads directory."""
+        url = urlsplit(source_url(photo_url))
+        if (url.scheme != "https" or url.netloc != SOURCE_HOST
+                or not url.path.startswith("/wp-content/uploads/")):
+            return None
+        allowed = {"image/jpeg": ("cover.jpg", b"\xff\xd8\xff"),
+                   "image/png": ("cover.png", b"\x89PNG\r\n\x1a\n")}
+        limit = 5 * 1024 * 1024
+        try:
+            resp = requests.get(url.geturl(), headers={"User-Agent": HEADERS["User-Agent"]},
+                                stream=True, timeout=(5, 8), allow_redirects=False)
+            try:
+                if resp.status_code != 200:
+                    return None
+                mime = resp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                if mime not in allowed:
+                    return None
+                name, signature = allowed[mime]
+                cover = bytearray()
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if len(cover) + len(chunk) > limit:
+                        return None
+                    cover.extend(chunk)
+                if not cover.startswith(signature):
+                    return None
+                return name, bytes(cover), mime
+            finally:
+                resp.close()
+        except (requests.RequestException, ValueError):
+            return None
+
     def send_photo(self, photo_url: str, caption: str, parse_mode: str = "HTML",
                    reply_markup: dict = None) -> bool:
-        """Send an image card (cover) with an HTML caption."""
-        if not self.bot_token or not self.chat_id:
-            print("[WARN] Telegram not configured, skipping photo")
-            self.last_result = SendResult("rejected", "sendPhoto")
+        """Send a complete, never sliced HTML caption and a source image."""
+        self.last_result = SendResult("rejected", "sendPhoto")
+        if (not self.bot_token or not self.chat_id or len(caption) > 1024
+                or os.environ.get("BACKFILL_DRYRUN", "").strip().lower() in ("1", "true", "yes")):
             return False
 
-        payload = {
-            "chat_id": self.chat_id,
-            "photo": photo_url,
-            "caption": caption[:1024],  # Telegram caption hard limit
-            "parse_mode": parse_mode,
-        }
+        payload = {"chat_id": self.chat_id, "caption": caption, "parse_mode": parse_mode}
         if reply_markup:
             payload["reply_markup"] = reply_markup
-        self.last_result = self._post_result("sendPhoto", payload, 15)
+        if urlsplit(source_url(photo_url)).netloc == SOURCE_HOST:
+            cover = self.fetch_source_cover(photo_url)
+            if not cover:
+                print("[WARN] Source cover unavailable; no photo posted")
+                return False
+            self.last_result = self._post_result("sendPhoto", payload, 20, files={"photo": cover})
+        else:
+            payload["photo"] = photo_url
+            self.last_result = self._post_result("sendPhoto", payload, 15)
         return self.last_result.state == "accepted"
 
     def answer_callback(self, callback_id: str, text: str = "") -> bool:
@@ -961,9 +1005,9 @@ class TelegramNotifier:
             f"🔔 <b>มีการ์ตูนอัปเดตใหม่!</b>",
             f"",
             f"━━━━━━━━━━━━━━━━━━",
-            f"📖 <b>{manga.title}</b>",
+            f"📖 <b>{html_lib.escape(manga.title)}</b>",
             f"",
-            f"🏷️ <b>ประเภท:</b> {type_badge}  |  {status_emoji} <b>สถานะ:</b> {manga.status}  |  ⭐ <b>Rating:</b> {manga.rating}",
+            f"🏷️ <b>ประเภท:</b> {type_badge}  |  {status_emoji} <b>สถานะ:</b> {html_lib.escape(manga.status)}  |  ⭐ <b>Rating:</b> {manga.rating}",
             f"━━━━━━━━━━━━━━━━━━",
             f"",
             f"📚 <b>ตอนใหม่ {len(new_chapters)} ตอน</b>  <i>(จากตอนที่ {prev_chapter})</i>",
@@ -1008,27 +1052,30 @@ class TelegramNotifier:
             f"✨ <b>อัปเดต {n} ตอน</b>  (ตอนที่ {prev_chapter} → {new_chapters[-1].number if new_chapters else prev_chapter})",
         ]
 
-        # Always spell out how many and exactly which chapters. List them all
-        # when few; for a big multi-chapter dump show the first–last range so the
-        # caption stays under Telegram's 1024-char limit.
-        max_show = 20
-        if n <= max_show:
-            links = ", ".join(f'<a href="{c.url}">{c.number}</a>' for c in new_chapters)
-            lines.append(f"📑 <b>ตอนที่:</b> {links}")
-        else:
-            first, last = new_chapters[0], new_chapters[-1]
-            lines.append(
-                f'📑 <b>ตอนที่:</b> <a href="{first.url}">{first.number}</a> – '
-                f'<a href="{last.url}">{last.number}</a>  (รวม {n} ตอน)'
-            )
-
         latest = new_chapters[-1] if new_chapters else None
-        latest_date = f"  <i>({latest.date})</i>" if latest and latest.date else ""
-        lines += [
-            "",
-            f'🔗 <a href="{source_url(manga.url)}"><b>อ่านต่อที่ Go-Manga</b></a>{latest_date}',
-        ]
-        return "\n".join(lines)
+        latest_date = f"  <i>({html_lib.escape(latest.date)})</i>" if latest and latest.date else ""
+        link = html_lib.escape(source_url(manga.url), quote=True)
+        footer = ["", f'🔗 <a href="{link}"><b>อ่านต่อที่ Go-Manga</b></a>{latest_date}']
+
+        def chapter_link(c):
+            url = html_lib.escape(c.url, quote=True)
+            return f'<a href="{url}">{html_lib.escape(c.number)}</a>'
+
+        if n:
+            detail = "📑 <b>ตอนที่:</b> " + ", ".join(chapter_link(c) for c in new_chapters)
+            caption = "\n".join([*lines, detail, *footer])
+            if n <= 20 and len(caption) <= 1024:
+                return caption
+            span = chapter_link(new_chapters[0])
+            if n > 1:
+                span += " – " + chapter_link(new_chapters[-1])
+            caption = "\n".join([*lines, f"📑 <b>ตอนที่:</b> {span}", *footer])
+            if len(caption) <= 1024:
+                return caption
+        caption = "\n".join([*lines, *footer])
+        if len(caption) <= 1024:
+            return caption
+        return f"📖 <b>{html_lib.escape(manga.title[:100])}</b>\nอัปเดต {n} ตอน"
 
     def send_update(self, update: dict) -> bool:
         if (not self.bot_token or not self.chat_id or

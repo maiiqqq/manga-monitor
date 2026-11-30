@@ -1,0 +1,45 @@
+name: Manga cover live read-only verification
+on:
+  push:
+    branches: [fix/go-manga-covers-preview]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      BACKFILL_DRYRUN: 'true'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements-dev.txt pytest
+      - run: python -m pytest -q
+      - name: Validate the Drako photo and caption without Telegram
+        run: |
+          python - <<'PY'
+          import go_manga_monitor as gm
+          s = gm.GoMangaScraper()
+          cards = s.scrape_list_page(pages=1)
+          url = 'https://www.go-manga.com/am-drako-majstor/'
+          m = s.scrape_manga_detail(url)
+          assert m and m.chapters, 'real chapter list unavailable'
+          by_number = {c.number: c for c in m.chapters}
+          chapters = [by_number[str(i)] for i in range(264, 276)]
+          c = next((x for x in cards if x['url'] == url), {})
+          m.title = c.get('title', 'I am Drako Majstor')
+          m.type_ = c.get('type_', m.type_)
+          assert m.status in {'Ongoing', 'Completed', 'Hiatus', 'Unknown'}
+          photo = gm.TelegramNotifier.fetch_source_cover(m.cover_image or c.get('cover_image', ''))
+          assert photo, 'real cover download failed'
+          caption = gm.TelegramNotifier('', '').format_update_caption({'manga': m, 'new_chapters': chapters, 'previous_chapter': '263'})
+          assert 1 <= len(caption) <= 1024
+          assert caption.count('<a href=') == caption.count('</a>')
+          assert '264' in caption and '275' in caption and 'body{' not in caption
+          print(f'[PHOTO PROBE] status={m.status} type={m.type_} mime={photo[2]} image_bytes={len(photo[1])} caption_chars={len(caption)}; no Telegram calls')
+          PY
+          git diff --exit-code -- monitor_state.json bookmarks.json bot_state.json delivery_state.json
