@@ -79,6 +79,7 @@ def test_long_photo_caption_never_splits_an_html_link():
 
 
 def test_cover_upload_sends_downloaded_bytes_not_a_remote_url(monkeypatch):
+    monkeypatch.delenv('BACKFILL_DRYRUN', raising=False)
     cover = "https://www.go-mangax.com/wp-content/uploads/drako.jpg"
     data = b"\xff\xd8\xff" + b"fixture-photo"
     image = Mock(status_code=200, headers={"Content-Type": "image/jpeg"})
@@ -97,6 +98,7 @@ def test_cover_upload_sends_downloaded_bytes_not_a_remote_url(monkeypatch):
 
 
 def test_cover_download_failure_is_definitely_not_a_sent_photo(monkeypatch):
+    monkeypatch.delenv('BACKFILL_DRYRUN', raising=False)
     image = Mock(status_code=403)
     monkeypatch.setattr(gm.requests, "get", Mock(return_value=image))
     post = Mock(side_effect=AssertionError("must not post unavailable image"))
@@ -104,4 +106,15 @@ def test_cover_download_failure_is_definitely_not_a_sent_photo(monkeypatch):
     notifier = gm.TelegramNotifier("dummy", "dummy")
     assert not notifier.send_photo("https://www.go-mangax.com/wp-content/uploads/not-found.jpg", "test")
     assert notifier.last_result.state == "rejected"
+    post.assert_not_called()
+
+def test_dry_run_cannot_download_a_cover_or_post_to_telegram(monkeypatch):
+    monkeypatch.setenv("BACKFILL_DRYRUN", "true")
+    fetch = Mock()
+    post = Mock()
+    monkeypatch.setattr(gm.requests, "get", fetch)
+    monkeypatch.setattr(gm.requests, "post", post)
+    notifier = gm.TelegramNotifier("dummy", "dummy")
+    assert not notifier.send_photo("https://www.go-mangax.com/wp-content/uploads/cover.jpg", "test")
+    fetch.assert_not_called()
     post.assert_not_called()
