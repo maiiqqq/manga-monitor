@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -30,8 +30,33 @@ load_dotenv()
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
-BASE_URL = "https://www.go-manga.com"
+BASE_URL = "https://www.go-mangax.com"
+# The original host is a persistent ID namespace, not a network destination.
+# Changing it would orphan bookmarks and turn accepted ledger entries into new events.
+IDENTITY_HOST = "www.go-manga.com"
+SOURCE_HOST = "www.go-mangax.com"
+_GO_MANGA_HOSTS = {IDENTITY_HOST, SOURCE_HOST, "go-manga.com", "go-mangax.com"}
 LIST_URL = f"{BASE_URL}/manga/?order=update"
+
+
+def _rewrite_site_host(url: str, host: str) -> str:
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() not in ("http", "https") or parsed.netloc.lower() not in _GO_MANGA_HOSTS:
+        return url
+    return urlunsplit(("https", host, parsed.path, parsed.query, parsed.fragment))
+
+
+def source_url(url: str) -> str:
+    return _rewrite_site_host(url, SOURCE_HOST)
+
+
+def manga_identity_url(url: str) -> str:
+    parsed = urlsplit(url)
+    if (parsed.scheme.lower() not in ("http", "https")
+            or parsed.netloc.lower() not in _GO_MANGA_HOSTS or not parsed.path.strip("/")):
+        return ""
+    return urlunsplit(("https", IDENTITY_HOST, parsed.path.rstrip("/") + "/", "", ""))
+
 STATE_FILE = Path(__file__).parent / "monitor_state.json"
 BOOKMARKS_FILE = Path(__file__).parent / "bookmarks.json"
 BOT_STATE_FILE = Path(__file__).parent / "bot_state.json"
@@ -224,7 +249,7 @@ class GoMangaScraper:
 
     def _get(self, url: str) -> Optional[BeautifulSoup]:
         try:
-            resp = self.session.get(url, timeout=REQUEST_TIMEOUT)
+            resp = self.session.get(source_url(url), timeout=REQUEST_TIMEOUT)
             resp.raise_for_status()
             # Force UTF-8 encoding (server incorrectly returns ISO-8859-1)
             resp.encoding = "utf-8"
@@ -328,7 +353,7 @@ class GoMangaScraper:
             val = img.get(attr, "")
             # Skip 1x1 placeholder / data-uri lazy placeholders
             if val and not val.startswith("data:") and "close.png" not in val:
-                return urljoin(BASE_URL, val)
+                return source_url(urljoin(BASE_URL, val))
         return ""
 
     def _parse_list_items(self, soup) -> list[dict]:
@@ -338,8 +363,8 @@ class GoMangaScraper:
             link = item.find("a", href=True)
             if not link:
                 continue
-            full_url = urljoin(BASE_URL, link.get("href", ""))
-            if not full_url.startswith(BASE_URL):
+            full_url = manga_identity_url(urljoin(BASE_URL, link.get("href", "")))
+            if not full_url:
                 continue
 
             # Title: prefer the .tt block, fall back to the link title attribute
@@ -369,7 +394,7 @@ class GoMangaScraper:
                 "title": title,
                 "url": full_url,
                 "latest_chapter": latest_chapter,
-                "latest_chapter_url": full_url,
+                "latest_chapter_url": source_url(full_url),
                 "latest_chapter_date": "",
                 "type_": type_,
                 "rating": rating,
@@ -395,9 +420,14 @@ class GoMangaScraper:
             print(f"[INFO] Fetching list page {page}: {url}")
             soup = self._get(url)
             if not soup:
+                if page == 1:
+                    raise RuntimeError("Go-Manga listing unavailable; no manga could be checked")
                 break
+            items = self._parse_list_items(soup)
+            if page == 1 and not items:
+                raise RuntimeError("Go-Manga listing returned no manga; check source or page layout")
             new_on_page = 0
-            for m in self._parse_list_items(soup):
+            for m in items:
                 if m["url"] in seen:
                     continue
                 seen.add(m["url"])
@@ -414,6 +444,7 @@ class GoMangaScraper:
     def scrape_manga_detail(self, manga_url: str) -> Optional[Manga]:
             """Scrape a manga detail page for full chapter list"""
             print(f"[INFO] Fetching detail: {manga_url}")
+            manga_url = manga_identity_url(manga_url) or manga_url
             soup = self._get(manga_url)
             if not soup:
                 return None
@@ -473,7 +504,7 @@ class GoMangaScraper:
                     chapters.append(Chapter(
                         number=chapter_num,
                         title=f"ตอนที่ {chapter_num}",
-                        url=urljoin(BASE_URL, a.get("href", "")),
+                        url=source_url(urljoin(BASE_URL, a.get("href", ""))),
                         date=self._parse_date(text),
                     ))
             else:
@@ -488,7 +519,7 @@ class GoMangaScraper:
                         continue
                     date = self._parse_date(link.parent.get_text(strip=True)) if link.parent else ""
                     chapters.append(Chapter(number=chapter_num, title=text,
-                                            url=urljoin(BASE_URL, href), date=date))
+                                            url=source_url(urljoin(BASE_URL, href)), date=date))
 
             # Deduplicate chapters
             seen = set()
@@ -947,7 +978,7 @@ class TelegramNotifier:
         lines.extend([
             f"",
             f"━━━━━━━━━━━━━━━━━━",
-            f"🔗 <a href=\"{manga.url}\"><b>📖 เปิดอ่านที่ Go-Manga</b></a>",
+            f"🔗 <a href=\"{source_url(manga.url)}\"><b>📖 เปิดอ่านที่ Go-Manga</b></a>",
             f"⏰ <i>{datetime.now().strftime('%d/%m/%Y %H:%M:%S')}</i>",
             f"━━━━━━━━━━━━━━━━━━",
         ])
@@ -995,7 +1026,7 @@ class TelegramNotifier:
         latest_date = f"  <i>({latest.date})</i>" if latest and latest.date else ""
         lines += [
             "",
-            f'🔗 <a href="{manga.url}"><b>อ่านต่อที่ Go-Manga</b></a>{latest_date}',
+            f'🔗 <a href="{source_url(manga.url)}"><b>อ่านต่อที่ Go-Manga</b></a>{latest_date}',
         ]
         return "\n".join(lines)
 
@@ -1039,7 +1070,7 @@ class TelegramNotifier:
         lines = ["📌 <b>สรุปเรื่องโปรดที่อัปเดต</b>", ""]
         for url, group in grouped.items():
             title = html_lib.escape(group[0]["title"][:160])
-            link = f'📖 <a href="{html_lib.escape(url, quote=True)}">{title}</a>'
+            link = f'📖 <a href="{html_lib.escape(source_url(url), quote=True)}">{title}</a>'
             lines.append(link if len(link) < 2000 else f"📖 <b>{title}</b>")
             numbers = ", ".join(html_lib.escape(i["chapter"]) for i in group)
             lines.append(f"    └ ตอนที่ {numbers}")
