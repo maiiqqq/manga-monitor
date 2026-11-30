@@ -1,0 +1,67 @@
+name: Verify Go-Manga covers and retry the confirmed missing card
+on:
+  push:
+    branches: [fix/go-manga-goddess-retry-20261130]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions:
+      contents: read
+    env:
+      BACKFILL_DRYRUN: 'true'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements-dev.txt pytest
+      - run: python -m pytest -q
+      - name: Validate existing real covers and HTML without Telegram
+        run: |
+          python - <<'PY'
+          import go_manga_monitor as gm
+          from PIL import Image
+          from io import BytesIO
+          scraper = gm.GoMangaScraper()
+          assert scraper.scrape_list_page(pages=1)
+          for slug, numbers in [('am-drako-majstor', range(264, 276)), ('goddess-abundance-genius', range(59, 61))]:
+              manga = scraper.scrape_manga_detail(f'https://www.go-manga.com/{slug}/')
+              assert manga and manga.chapters
+              by_number = {c.number: c for c in manga.chapters}
+              chapters = [by_number[str(n)] for n in numbers]
+              photo = gm.TelegramNotifier.fetch_source_cover(manga.cover_image)
+              assert photo and photo[2] == 'image/jpeg', 'real cover conversion failed'
+              with Image.open(BytesIO(photo[1])) as image:
+                  image.verify()
+              caption = gm.TelegramNotifier('', '').format_update_caption({'manga': manga, 'new_chapters': chapters})
+              assert 1 <= len(caption) <= 1024 and caption.count('<a href=') == caption.count('</a>')
+              assert str(numbers[0]) in caption and str(numbers[-1]) in caption
+              assert 'body{' not in caption and manga.status in ('Ongoing', 'Completed', 'Hiatus', 'Unknown')
+              print(f'[COVER VERIFIED] {slug} jpeg_bytes={len(photo[1])} caption_chars={len(caption)} status={manga.status}')
+          PY
+          git diff --exit-code -- monitor_state.json bookmarks.json bot_state.json delivery_state.json
+  retry:
+    needs: verify
+    if: ${{ github.event.created && github.run_attempt == '1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt
+      - name: Deliver only Goddess of Abundance 59–60
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PYTHONUNBUFFERED: '1'
+        run: python retry_goddess.py
