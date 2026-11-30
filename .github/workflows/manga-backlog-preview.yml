@@ -1,0 +1,30 @@
+name: Manga backlog read-only preview
+on:
+  push:
+    branches: [fix/go-manga-backlog-preview]
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      BACKFILL_DRYRUN: 'true'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt
+      - run: |
+          python manga_backfill_once.py preview backlog.json
+          git diff --exit-code -- monitor_state.json bookmarks.json bot_state.json delivery_state.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: manga-backlog-preview
+          path: backlog.json
+          retention-days: 1
+          if-no-files-found: error
