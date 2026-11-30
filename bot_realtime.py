@@ -111,6 +111,7 @@ def _preview():
     check_urls = os.environ.get("CHECK_URLS", "").strip()
     if check_urls:
         for url in filter(None, (u.strip() for u in check_urls.split(","))):
+            url = gm.manga_identity_url(url) or url
             manga = scraper.scrape_manga_detail(url)
             if manga:
                 print(f"[PREVIEW] {manga.title}: baseline={state.get_last_chapter(url)} "
@@ -151,6 +152,7 @@ def main():
     if check_urls:
         today = gm.site_today()
         for url in [u.strip() for u in check_urls.split(",") if u.strip()]:
+            url = gm.manga_identity_url(url) or url
             manga = scraper.scrape_manga_detail(url)
             if not manga or not manga.chapters:
                 print(f"[CHECK] {url}: could not fetch / no chapters")
