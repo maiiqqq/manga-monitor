@@ -1,0 +1,48 @@
+name: Deliver verified Manga Monitor backlog
+on:
+  push:
+    branches: [fix/go-manga-backlog-delivery-20261130]
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: manga-backlog-delivery-20261130
+  cancel-in-progress: false
+jobs:
+  deliver:
+    if: ${{ github.event.created && github.run_attempt == '1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: manga-backlog-preview
+          github-token: ${{ github.token }}
+          run-id: '46395504969'
+          path: verified-backlog
+      - name: Send only the reviewed chapters to the existing Telegram chat
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PYTHONUNBUFFERED: '1'
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import go_manga_monitor as gm
+          from delivery_ledger import make_store, target_scope
+          if not gm.TELEGRAM_BOT_TOKEN or not gm.TELEGRAM_CHAT_ID:
+              raise SystemExit("Configured Telegram target missing")
+          scope = target_scope(gm.TELEGRAM_BOT_TOKEN, gm.TELEGRAM_CHAT_ID)
+          doc, _ = make_store(gm.DELIVERY_FILE).read()
+          if scope not in {entry["scope"] for entry in doc["entries"].values() if entry["status"] == "accepted"}:
+              raise SystemExit("Configured target does not match prior accepted deliveries")
+          PY
+          python manga_backfill_once.py send verified-backlog/backlog.json --expected-sha256 4f0ce0b30d5218a58e8415d4d21f5f69e228dcde3fb8d78e65dc9535e25a65a5
